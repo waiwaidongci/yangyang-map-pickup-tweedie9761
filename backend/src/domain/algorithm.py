@@ -22,7 +22,9 @@ def predict(history, candidates, power):
     return model.predict(cleaner.transform(matrix(candidates, INPUTS)))
 
 
-def evaluate(rows, params):
+def split_holdout(rows):
+    """Deterministic stratified zero/positive holdout shared by every model
+    version comparison, so two versions are always scored on the same rows."""
     ordered = sorted(rows, key=lambda row: row["id"])
     history = [r for r in ordered if r["observed"]]
     pending = [r for r in ordered if not r["observed"]]
@@ -32,6 +34,11 @@ def evaluate(rows, params):
     if any(r["refill_packs"] > 0 for r in pending):
         raise ValueError("Unvisited map stops must use zero for refill_packs.")
     train, test = train_test_split(history, test_size=.25, random_state=SEED, stratify=has_refill)
+    return ordered, history, pending, train, test
+
+
+def evaluate(rows, params):
+    ordered, history, pending, train, test = split_holdout(rows)
     holdout = predict(train, test, params.variance_power)
     actual = np.asarray([r["refill_packs"] for r in test])
     candidates = pending or test

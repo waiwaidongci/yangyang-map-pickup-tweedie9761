@@ -55,6 +55,19 @@ curl --fail http://127.0.0.1:18306/api/auth/login \
 
 巡访物料岗在审批后提交可装箱数 `capacity`。分派按发车倒计时优先，最后一站可分配部分请求箱数，余量列在缺箱清单。回传按地图语言的交接箱数、未装箱余额和需先盘点的领取点。容量 0 保留缺箱和盘点清单，容量 5 最多装五箱。
 
+## 补给模型换版、盘点更正与接印
+
+印刷组评估是否把补给模型从现版（默认 `variance_power=1.5`）换到候选版（如 `1.7`）。换版门槛由 `/api/workflow` 的 `supply_switch` 给出，全部规则在 `backend/src/domain/supply_switch.py`：
+
+1. **同一批留出记录比较**：`POST /api/supply-switch/evaluations`（analyst）提交 `dataset_id`、`current_variance_power`、`candidate_variance_power`。两版复用 `algorithm.split_holdout` 的同一确定性分层留出（种子 201、25%），返回各自的 `holdout_tweedie_deviance`、MAE、`holdout_ids` 与 `same_holdout=true`。
+2. **断供站分摊与稳健门槛**：请求体可选 `inventory`：`total_demand`（当场需求总数）与每个断供站的 `stop_id`、`demand_lower`、`demand_upper`（盘点上下界），`prediction` 可省略——省略时由候选版在该批观测上拟合预测。可行分摊满足 `Σlower ≤ total ≤ Σupper`。门槛要求**存在可行分摊**且新版在**每一种**可行分摊下的 Tweedie 偏差都不高于 `4.8`；凸偏差在分摊多面体顶点取最大，服务枚举全部顶点得到精确的 `worst_deviance` 与 `worst_allocation`。`switch_allowed=true` 才允许换版。
+3. **审核结论**：reviewer 用 `PUT /api/supply-switch/evaluations/{id}/decision` 写入 `switch` 或 `keep` 与 8–600 字说明；记录 `switch` 时服务端复验门槛，未过返回 409 `switch_gate_not_met`。重复提交相同结论幂等，改结论返回 409 `switch_decision_finalized`。
+4. **盘点与迟到更正**：analyst 用 `POST /api/inventory-counts` 录入首版盘点（修订 1），用 `POST /api/inventory-corrections` 提交迟到更正（修订递增）。更正事务把该批次所有仍为 `pending` 的印单置为 `awaiting_revalidation`，并在响应 `affected_order_ids` 中列出；已 `accepted` 的印单不受影响，仍按接印时锁定的 `model_version`（原版）印刷。`GET /api/batches/{dataset_id}/inventory/latest` 取最新盘点，`GET /api/inventory-counts/{id}` 取明细。
+5. **印单与接印**：`POST /api/print-orders`（analyst）可直接给 `items`，或给已成功的 `run_id` 由其产物记录生成印单行；创建时若已有盘点会保存门槛快照与 `validated_revision`。`POST /api/print-orders/{id}/accept`（analyst）接印，可带 `Idempotency-Key`；成功返回凭据 `id` 与 `credential_code`。
+   - 接印重试（相同 `Idempotency-Key`，或对已接印单再次调用）**不新增印单/凭据**，返回首次入账的同一凭据（`replayed=true`，保留原 `created_at`）；`GET /api/print-orders/{id}/credential` 随时取回原凭据。同一幂等键用于另一张印单返回 409 `idempotency_key_conflict`。
+   - 印单处于 `awaiting_revalidation`（或最新盘点修订新于印单已校验修订）时，接印先按最新盘点重算稳健门槛：通过才入账并标 `revalidated=true`；不通过返回 409 `revalidation_failed`，印单保持未接，等待下一次盘点更正。
+   - 接印与盘点更正按批次获取事务级 advisory lock 串行化，状态转移用 `SELECT ... FOR UPDATE` 与条件更新，凭据表对 `print_order_id` 和 `(actor_id, idempotency_key)` 建唯一约束；`GET /api/batches/{dataset_id}/supply-ledger`（reviewer）按 `seq` 返回批次流水账，`seq` 即入账先后，并发时以先提交事务的结果为准。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
